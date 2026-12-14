@@ -1,0 +1,26 @@
+# أسطى — نسخة التجربة على السيرفر (3.2): التطبيقات الخمسة مرتبطة، في وضع التجربة، بلا قاعدة بيانات بعد.
+# مشروع Docker Manager باسم server-usta، على المنفذ 8130.
+# الحزمة usta-app.zip تُنزَّل من المستودع العام abtkare/usta-admin عند كل تشغيل،
+# فالتحديث = رفع حزمة جديدة ثم إعادة التشغيل بعد 5 دقائق على الأقل.
+# الخادم وقاعدة البيانات يُضافان هنا في الجلسة 7. لا سر في هذا الملف ولا في الحزمة.
+services:
+  usta-web:
+    image: nginx:1.27-alpine
+    container_name: usta-web
+    restart: unless-stopped
+    ports:
+      - "8130:80"
+    environment:
+      PKG_URL: "https://github.com/abtkare/usta-admin/raw/main/usta-app.zip"
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        echo "usta: $(date -u '+%Y-%m-%d %H:%M:%S') تنزيل الحزمة من $${PKG_URL}"
+        rm -rf /tmp/pkg /tmp/usta-app.zip && mkdir -p /tmp/pkg
+        n=0; until wget -q -O /tmp/usta-app.zip "$${PKG_URL}?t=$$(date +%s)"; do n=$$((n+1)); [ $$n -ge 5 ] && { echo "usta: فشل التنزيل"; exit 1; }; sleep 6; done
+        unzip -q /tmp/usta-app.zip -d /tmp/pkg
+        rm -rf /usr/share/nginx/html/* && cp -r /tmp/pkg/. /usr/share/nginx/html/
+        echo "usta: الحجم $$(wc -c < /tmp/usta-app.zip) بايت · النسخة $$(cat /usr/share/nginx/html/version.txt)"
+        printf 'server {\n listen 80;\n root /usr/share/nginx/html;\n charset utf-8;\n location / { try_files $$uri $$uri/ =404; add_header Cache-Control "no-cache"; }\n location = /api/health { default_type application/json; return 200 "{\\"ok\\":true,\\"app\\":\\"usta\\",\\"mode\\":\\"trial\\",\\"version\\":\\"3.2\\"}"; }\n}\n' > /etc/nginx/conf.d/default.conf
+        exec nginx -g 'daemon off;'
