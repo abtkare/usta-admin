@@ -1,0 +1,81 @@
+# أسطى — الرابط الآمن. مشروع Docker Manager مستقل باسم usta-https، يعمل مرة واحدة ثم يتوقف.
+# يضيف إلى خادم الويب الموجود على السيرفر ملفاً واحداً لأسطى، ويطلب له شهادة أمان مجانية تتجدد وحدها.
+# لا يعدّل ملف أي مشروع آخر، ولا يعيد تحميل خادم الويب إلا بعد نجاح فحص الإعداد. وإن فشل شيء يتراجع عن ملفه.
+# إعادة التشغيل آمنة. لتغيير النطاق: يُبدَّل USTA_DOMAIN ويُعاد التشغيل، والرابط السابق يبقى يعمل.
+name: usta-https
+services:
+  usta-https:
+    image: ubuntu:24.04
+    container_name: usta-https
+    restart: "no"
+    privileged: true
+    pid: host
+    network_mode: host
+    environment:
+      USTA_DOMAIN: "usta.72-61-18-234.sslip.io"
+    command:
+      - nsenter
+      - -t
+      - "1"
+      - -m
+      - -u
+      - -i
+      - -n
+      - -p
+      - --
+      - bash
+      - -c
+      - |
+        set -u
+        D="$$USTA_DOMAIN"; W=/var/www/usta-acme; L="/etc/letsencrypt/live/$$D"
+        die() { echo "✗ $$*"; exit 1; }
+        [[ "$$D" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$$ ]] || die "النطاق غير صالح"
+        command -v nginx >/dev/null 2>&1 && [ -d /etc/nginx ] || die "خادم الويب غير موجود على السيرفر. لم نغيّر شيئاً"
+        nginx -t >/dev/null 2>&1 || die "في إعداد خادم الويب خطأ سابق لا علاقة لأسطى به. لم نغيّر شيئاً"
+        A=/etc/nginx/sites-available; E=/etc/nginx/sites-enabled
+        [ -d "$$A" ] && [ -d "$$E" ] || { A=/etc/nginx/conf.d; E=; }
+        N="usta-$$D.conf"; C="$$A/$$N"; U="usta_$${D//[.-]/_}"; NEW=1; B=
+        grep -Rhs --exclude="$$N" '' /etc/nginx | sed 's/#.*//' | tr '\n\t' '  ' | grep -oE 'server_name [^;]*;' | tr ';' ' ' | grep -F " $$D " >/dev/null && die "النطاق مستعمل في موقع آخر على السيرفر. لم نغيّر شيئاً"
+        curl -fsS --max-time 8 http://127.0.0.1:8130/version.txt 2>/dev/null | grep -q '^usta ' || die "أسطى لا تعمل على السيرفر الآن. شغّل server-usta أولاً. لم نغيّر شيئاً"
+        # 18130 باب داخلي يفتحه usta-server.yml الجديد. إن كان لمشروع آخر نتوقف
+        if (exec 3<>/dev/tcp/127.0.0.1/18130) 2>/dev/null; then curl -fsS --max-time 8 http://127.0.0.1:18130/version.txt 2>/dev/null | grep -q '^usta ' || die "المنفذ 18130 لمشروع آخر. لم نغيّر شيئاً"; fi
+        [ -f "$$C" ] && { NEW=; B="$$(cat "$$C")"; }
+        reload() { systemctl reload nginx 2>/dev/null || nginx -s reload; }
+        undo() { if [ -n "$$NEW" ]; then rm -f "$$C" $${E:+"$$E/$$N"}; else printf '%s\n' "$$B" > "$$C"; fi; nginx -t >/dev/null 2>&1 && reload; }
+        apply() { [ -n "$$E" ] && ln -sfn "$$C" "$$E/$$N"; nginx -t >/dev/null 2>&1 || { undo; die "لم يُقبل الإعداد، فتراجعنا عنه"; }; reload || { undo; die "تعذّر تحميل الإعداد، فتراجعنا عنه"; }; sleep 1; }
+        page() {
+          echo "# أسطى: يكتبه مشروع usta-https. لا يُعدَّل يدوياً"
+          echo "upstream $$U { server 127.0.0.1:18130 max_fails=0; server 127.0.0.1:8130 backup; }"
+          echo "server { listen 80; server_name $$D; location /.well-known/acme-challenge/ { root $$W; } location / { return $$1; } }"
+          [ "$$1" = 503 ] && return 0
+          cat <<CONF
+        server {
+          listen 443 ssl;
+          server_name $$D;
+          ssl_certificate $$L/fullchain.pem;
+          ssl_certificate_key $$L/privkey.pem;
+          ssl_protocols TLSv1.2 TLSv1.3;
+          client_max_body_size 9m;
+          location / {
+            proxy_pass http://$$U;
+            proxy_http_version 1.1;
+            proxy_next_upstream error;
+            proxy_set_header Connection "";
+            proxy_set_header Host \$$host;
+            proxy_set_header X-Real-IP \$$remote_addr;
+            proxy_set_header X-Forwarded-Proto https;
+            proxy_read_timeout 65s;
+          }
+        }
+        CONF
+        }
+        if [ ! -s "$$L/fullchain.pem" ]; then
+          command -v certbot >/dev/null 2>&1 || { apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq certbot; } >/dev/null 2>&1 || die "تعذّر تثبيت أداة الشهادات. لم نغيّر شيئاً"
+          mkdir -p "$$W"; page 503 > "$$C"; apply
+          echo "usta: طلب شهادة الأمان لـ $$D"
+          certbot certonly --webroot -w "$$W" -d "$$D" --cert-name "$$D" --non-interactive --agree-tos --register-unsafely-without-email --deploy-hook "systemctl reload nginx || nginx -s reload" 2>&1 | tail -12
+          [ -s "$$L/fullchain.pem" ] || { undo; die "لم تصدر شهادة الأمان، فتراجعنا عن التغيير"; }
+        fi
+        page '301 https://$$host$$request_uri' > "$$C"; apply
+        for i in 1 2 3 4 5 6; do curl -fsS --max-time 8 --resolve "$$D:443:127.0.0.1" "https://$$D/version.txt" 2>/dev/null | grep '^usta ' && { echo "✓ الرابط الآمن يعمل: https://$$D"; exit 0; }; sleep 3; done
+        die "الملف أُضيف لكن الرابط لا يجيب بعد. انتظر دقيقتين ثم افتحه"
