@@ -1,8 +1,10 @@
-# أسطى — نسخة التجربة على السيرفر (3.2): التطبيقات الخمسة مرتبطة، في وضع التجربة، بلا قاعدة بيانات بعد.
-# مشروع Docker Manager باسم server-usta، على المنفذ 8130.
-# الحزمة usta-app.zip تُنزَّل من المستودع العام abtkare/usta-admin عند كل تشغيل،
-# فالتحديث = رفع حزمة جديدة ثم إعادة التشغيل بعد 5 دقائق على الأقل.
-# الخادم وقاعدة البيانات يُضافان هنا في الجلسة 7. لا سر في هذا الملف ولا في الحزمة.
+# أسطى — مشروع Docker Manager باسم server-usta، يفتح من الرابط الآمن وحده (usta-https.yml يُشغَّل قبله).
+# usta-web     يعرض التطبيقات ويمرّر /api/ إلى الخادم. يعمل وحده حتى لو توقف الخادم.
+# usta-server  الخادم، من الحزمة نفسها (server/server.js). لا منفذ له على الإنترنت.
+# usta-db      قاعدة البيانات. لا منفذ لها على الإنترنت.
+# الحزمة usta-app.zip تُنزَّل من المستودع العام عند كل تشغيل: التحديث = رفع حزمة جديدة ثم إعادة التشغيل بعد 5 دقائق على الأقل.
+# لا سر في هذا الملف ولا في الحزمة: كل سر يُولَّد على السيرفر عند أول تشغيل ويبقى في وحدات التخزين.
+name: server-usta
 services:
   usta-web:
     image: nginx:1.27-alpine
@@ -10,17 +12,101 @@ services:
     restart: unless-stopped
     ports:
       - "8130:80"
+      - "127.0.0.1:18130:81"   # باب داخلي للرابط الآمن وحده (usta-https.yml)، لا يصله الإنترنت
     environment:
       PKG_URL: "https://github.com/abtkare/usta-admin/raw/main/usta-app.zip"
     entrypoint: ["/bin/sh", "-c"]
     command:
       - |
         set -e
-        echo "usta: $(date -u '+%Y-%m-%d %H:%M:%S') تنزيل الحزمة من $${PKG_URL}"
+        echo "usta: $$(date -u '+%Y-%m-%d %H:%M:%S') تنزيل الحزمة من $${PKG_URL}"
         rm -rf /tmp/pkg /tmp/usta-app.zip && mkdir -p /tmp/pkg
         n=0; until wget -q -O /tmp/usta-app.zip "$${PKG_URL}?t=$$(date +%s)"; do n=$$((n+1)); [ $$n -ge 5 ] && { echo "usta: فشل التنزيل"; exit 1; }; sleep 6; done
         unzip -q /tmp/usta-app.zip -d /tmp/pkg
-        rm -rf /usr/share/nginx/html/* && cp -r /tmp/pkg/. /usr/share/nginx/html/
+        rm -rf /tmp/pkg/server /usr/share/nginx/html/* && cp -r /tmp/pkg/. /usr/share/nginx/html/
         echo "usta: الحجم $$(wc -c < /tmp/usta-app.zip) بايت · النسخة $$(cat /usr/share/nginx/html/version.txt)"
-        printf 'server {\n listen 80;\n root /usr/share/nginx/html;\n charset utf-8;\n location / { try_files $$uri $$uri/ =404; add_header Cache-Control "no-cache"; }\n location = /api/health { default_type application/json; return 200 "{\\"ok\\":true,\\"app\\":\\"usta\\",\\"mode\\":\\"trial\\",\\"version\\":\\"3.2\\"}"; }\n}\n' > /etc/nginx/conf.d/default.conf
+        cat > /etc/nginx/conf.d/default.conf <<'CONF'
+        # الباب المكشوف 8130 بلا تشفير: لا يصل منه شيء إلى الخادم، ويحوّل الزائر إلى الرابط الآمن. رقم النسخة وحده يُقرأ منه
+        server {
+          listen 80;
+          server_tokens off;
+          location = /version.txt { root /usr/share/nginx/html; }
+          location / { return 302 https://usta.72-61-18-234.sslip.io$$request_uri; }
+        }
+        # الباب الداخلي: لا يصله إلا خادم الويب على السيرفر (usta-https.yml)، فتُصدَّق ترويساته
+        server {
+          listen 81;
+          absolute_redirect off;   # وإلا حُوّل /client إلى المنفذ 81
+          root /usr/share/nginx/html;
+          charset utf-8;
+          server_tokens off;
+          client_max_body_size 9m;
+          resolver 127.0.0.11 valid=10s ipv6=off;
+          location / { try_files $$uri $$uri/ =404; add_header Cache-Control "no-cache"; }
+          location /api/ {
+            set $$usta_up http://usta-server:8080;
+            proxy_pass $$usta_up;
+            proxy_http_version 1.1;
+            proxy_set_header Connection "";
+            proxy_set_header X-Real-IP $$http_x_real_ip;
+            proxy_set_header X-Forwarded-Proto $$http_x_forwarded_proto;
+            proxy_connect_timeout 3s;
+            proxy_read_timeout 60s;
+            error_page 502 504 = @down;
+          }
+          location @down { default_type application/json; return 503 '{"ok":false,"app":"usta","code":"down","msg":"الخادم يبدأ الآن. حاول بعد دقيقة"}'; }
+        }
+        CONF
         exec nginx -g 'daemon off;'
+  usta-server:
+    image: node:22-alpine
+    container_name: usta-server
+    restart: unless-stopped
+    depends_on: [usta-db]
+    environment:
+      PKG_URL: "https://github.com/abtkare/usta-admin/raw/main/usta-app.zip"
+      USTA_MODE: "trial"
+      USTA_DATA: "/data"
+      PGHOST: "usta-db"
+      PGUSER: "usta"
+      PGDATABASE: "usta"
+      DB_PASSWORD_FILE: "/db-secret/password"
+    volumes:
+      - usta_data:/data
+      - usta_db_secret:/db-secret:ro
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        mkdir -p /data/app /tmp/pkg
+        n=0; got=1; until wget -q -O /tmp/usta-app.zip "$${PKG_URL}?t=$$(date +%s)"; do n=$$((n+1)); [ $$n -ge 5 ] && { got=0; break; }; sleep 6; done
+        if [ $$got = 1 ] && rm -rf /tmp/pkg/* && unzip -q /tmp/usta-app.zip -d /tmp/pkg && [ -s /tmp/pkg/server/server.js ]; then
+          cp /tmp/pkg/server/server.js /data/app/server.new && mv /data/app/server.new /data/app/server.js; echo "usta: الخادم من حزمة $$(cat /tmp/pkg/version.txt)"
+        elif [ -s /data/app/server.js ]; then echo "usta: لم تصل حزمة فيها خادم، نكمل بآخر نسخة محفوظة"
+        else echo "usta: لا خادم في الحزمة ولا نسخة محفوظة. ارفع الحزمة ثم أعد التشغيل"; sleep 60; exit 1; fi
+        rm -rf /tmp/pkg /tmp/usta-app.zip
+        chown -R node:node /data
+        exec su node -s /bin/sh -c 'exec node /data/app/server.js'
+  usta-db:
+    image: postgis/postgis:16-3.4-alpine
+    container_name: usta-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: "usta"
+      POSTGRES_DB: "usta"
+    volumes:
+      - usta_db:/var/lib/postgresql/data
+      - usta_db_secret:/db-secret
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        f=/db-secret/password
+        if [ ! -s $$f ]; then head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > $$f.new; mv $$f.new $$f; echo "usta: وُلِّدت كلمة مرور قاعدة البيانات على السيرفر"; fi
+        chown 1000:1000 $$f; chmod 400 $$f; chmod 711 /db-secret
+        export POSTGRES_PASSWORD="$$(cat $$f)"
+        exec docker-entrypoint.sh postgres
+volumes:
+  usta_data:
+  usta_db:
+  usta_db_secret:
