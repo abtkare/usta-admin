@@ -66,6 +66,8 @@ services:
     environment:
       PKG_URL: "https://github.com/abtkare/usta-admin/raw/main/usta-app.zip"
       USTA_MODE: "trial"
+      # بصمة كلمة مرور المدير العام، لا الكلمة نفسها. تُطبَّق مرة واحدة، ومن غيّر كلمته لا تتأثر
+      USTA_BOSS_HASH: "s1$$WjgmxSCqrxD7GatYUKYpdw$$VvevhRQ_F3sw9Cm8tpzGuhKdCoUN6mRcyY_UzKPBpT0"
       USTA_DATA: "/data"
       PGHOST: "usta-db"
       PGUSER: "usta"
